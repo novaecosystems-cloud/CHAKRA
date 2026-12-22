@@ -83,7 +83,7 @@ $ledger = "ledger\live_calls.csv"
 & $exe --weights 0,1,0,0,0               --label nifty50_india    --log-live $ledger | Select-String -Pattern "TS1 v1.0 Next-Session|LEDGER|RECORD"
 & $exe --weights 1,0,0,0,0               --label sp500_us         --log-live $ledger | Select-String -Pattern "TS1 v1.0 Next-Session|LEDGER|RECORD"
 
-Write-Host "`n=== Latest Live Ledger (ledger\live_calls.csv) ===" -ForegroundColor Green
-Get-Content (Join-Path $PSScriptRoot $ledger) -Tail 10
+Write-Host "`n=== Auto-Grading Live Track Record ===" -ForegroundColor Green
+& $exe --score-ledger $ledger
 Write-Host "`nTo timestamp permanently in Git:" -ForegroundColor Yellow
 Write-Host '  git add ledger/live_calls.csv; git commit -m "Live call $(Get-Date -Format yyyy-MM-dd)"'
