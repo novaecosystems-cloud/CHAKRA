@@ -1,3 +1,12 @@
+---
+title: CHAKRA Risk Terminal
+emoji: 🟠
+colorFrom: yellow
+colorTo: gray
+sdk: docker
+app_port: 7860
+---
+
 # CHAKRA — Cross-asset Hedging, Allocation & Kinetic Risk Analytics
 
 > **Glass-Box Systemic Risk & Crash-Shield Terminal** — pure Rust, zero external crates, multi-core stress engine + Bloomberg-style web terminal covering **26 years (`2000–2026`, `6,616` trading days)** across **US (`S&P 500`) + India (`Nifty 50` / pre-2007 `BSE Sensex`) + Safe Havens (`VIX`, `10Y Treasury*`, `Gold`, `USD`)**.
