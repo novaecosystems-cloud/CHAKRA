@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: chakra-risk-terminal
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/status
+    envVars:
+      - key: TS1_HOST
+        value: 0.0.0.0

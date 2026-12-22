@@ -30,8 +30,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = Path(__file__).resolve().parent
 EXE_PATH = ROOT / "target" / "release" / ("test_subject_1.exe" if os.name == "nt" else "test_subject_1")
-HOST = os.environ.get("TS1_HOST", "127.0.0.1")
-PORT = int(os.environ.get("TS1_PORT", "8765"))
+PORT = int(os.environ.get("PORT", os.environ.get("TS1_PORT", "8765")))
+HOST = os.environ.get("TS1_HOST", "0.0.0.0" if "PORT" in os.environ else "127.0.0.1")
 
 CUSTOM_LLM_URL = os.environ.get("TS1_LLM_URL", "").strip()
 CUSTOM_LLM_MODEL = os.environ.get("TS1_LLM_MODEL", "").strip()

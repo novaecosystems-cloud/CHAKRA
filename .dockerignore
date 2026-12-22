@@ -1,0 +1,6 @@
+target/
+.git/
+data/*.json
+data/*.html
+**/__pycache__/
+*.pyc
