@@ -1,4 +1,5 @@
 mod data;
+mod json_out;
 mod ledger;
 mod monte_carlo;
 mod regimes;
@@ -8,6 +9,7 @@ use std::env;
 use std::thread;
 
 use crate::data::{ASSET_NAMES, N_ASSETS, build_returns, dot, load_market_csv};
+use crate::json_out::{CrisisJsonRow, StrategyJsonRow, build_curve_series, print_json_report};
 use crate::ledger::{append_live_ledger, score_live_ledger};
 use crate::monte_carlo::{SimModel, simulate_multicore};
 use crate::regimes::{Regime, compute_regimes};
@@ -70,22 +72,25 @@ fn main() {
     }
 
     let n_threads = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let json_mode = args.iter().any(|a| a == "--json");
     let regimes = compute_regimes(&rets, &weights);
 
-    println!("=== TEST SUBJECT 1 — Glass-Box Systemic Risk Engine (Pure Rust, {n_threads} threads) ===");
-    println!(
-        "Data   : {} trading days ({} -> {}) | Fee: {:.2}% ({:.0} bps) per rebalance",
-        rets.len(),
-        rows[0].date,
-        rows.last().unwrap().date,
-        fee_rate * 100.0,
-        fee_bps
-    );
-    print!("Weights: ");
-    for i in 0..N_ASSETS {
-        print!("{} {:.0}%{}", ASSET_NAMES[i], weights[i] * 100.0, if i + 1 < N_ASSETS { " | " } else { "" });
+    if !json_mode {
+        println!("=== TEST SUBJECT 1 — Glass-Box Systemic Risk Engine (Pure Rust, {n_threads} threads) ===");
+        println!(
+            "Data   : {} trading days ({} -> {}) | Fee: {:.2}% ({:.0} bps) per rebalance",
+            rets.len(),
+            rows[0].date,
+            rows.last().unwrap().date,
+            fee_rate * 100.0,
+            fee_bps
+        );
+        print!("Weights: ");
+        for i in 0..N_ASSETS {
+            print!("{} {:.0}%{}", ASSET_NAMES[i], weights[i] * 100.0, if i + 1 < N_ASSETS { " | " } else { "" });
+        }
+        println!("\n(*10Y Bond is a transparent duration-7 price proxy from ^TNX yield changes.)");
     }
-    println!("\n(*10Y Bond is a transparent duration-7 price proxy from ^TNX yield changes.)");
 
     // --- Strictly Causal Walk-Forward Judge (every decision on day t uses ONLY <= t-1) ---
     let mut bh_r = Vec::with_capacity(rets.len());
@@ -141,6 +146,80 @@ fn main() {
     let (v1_gross, _, _) = apply_fees(&bh_r, &v1_exp_vec, 0.0);
 
     let years = (rets.len() as f64) / 252.0;
+    let latest = regimes.last().unwrap();
+    let latest_date = rows.last().unwrap().date.as_str();
+    let next_v1_exp = next_ts1_v1_exposure(latest, *v1_exp_vec.last().unwrap_or(&1.0));
+    let lambda_stress = match latest.regime {
+        Regime::Calm => 0.15,
+        Regime::Fragile => 0.45,
+        Regime::Crisis => 0.80,
+    };
+
+    let n_sims = 200_000usize;
+    let horizon = 10usize;
+    let ra = simulate_multicore(SimModel::Gaussian, &rets, &weights, n_sims, horizon, lambda_stress, n_threads);
+    let rb = simulate_multicore(SimModel::Bootstrap, &rets, &weights, n_sims, horizon, lambda_stress, n_threads);
+    let rd = simulate_multicore(SimModel::Hybrid, &rets, &weights, n_sims, horizon, lambda_stress, n_threads);
+
+    let mut day_idx: Vec<(usize, f64)> = rets.iter().enumerate().map(|(i, d)| (i, dot(&weights, &d.r))).collect();
+    day_idx.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let tail_n = (rets.len() / 100).max(1);
+    let mut contrib = [0.0; N_ASSETS];
+    for &(i, _) in &day_idx[..tail_n] {
+        for k in 0..N_ASSETS {
+            contrib[k] += (weights[k] * rets[i].r[k]) / (tail_n as f64);
+        }
+    }
+
+    let crisis_defs = [
+        ("2008 GFC", "2008-01-01", "2009-03-31"),
+        ("2011 Euro", "2011-04-01", "2011-12-31"),
+        ("2020 COVID", "2020-01-01", "2020-04-30"),
+        ("2022 Rate", "2022-01-01", "2022-12-31"),
+    ];
+
+    if json_mode {
+        let strat_rows = [
+            StrategyJsonRow { name: "Buy & Hold", net: eval_perf(&bh_net), gross: eval_perf(&bh_net), switches: bh_sw, turn_per_yr: bh_turn / years },
+            StrategyJsonRow { name: "200-DMA Baseline", net: eval_perf(&ma_net), gross: eval_perf(&ma_gross), switches: ma_sw, turn_per_yr: ma_turn / years },
+            StrategyJsonRow { name: "TS1-Bayes (Filter)", net: eval_perf(&ts1_net), gross: eval_perf(&ts1_gross), switches: ts1_sw, turn_per_yr: ts1_turn / years },
+            StrategyJsonRow { name: "TS1-LogReg (Purged)", net: eval_perf(&ml_net), gross: eval_perf(&ml_gross), switches: ml_sw, turn_per_yr: ml_turn / years },
+            StrategyJsonRow { name: "TS1-VolMgr (M&M17)", net: eval_perf(&vol_net), gross: eval_perf(&vol_gross), switches: vol_sw, turn_per_yr: vol_turn / years },
+            StrategyJsonRow { name: "TS1 v1.0 (Combined)", net: eval_perf(&v1_net), gross: eval_perf(&v1_gross), switches: v1_sw, turn_per_yr: v1_turn / years },
+        ];
+        let crisis_rows: Vec<CrisisJsonRow<'_>> = crisis_defs
+            .iter()
+            .map(|&(name, s, e)| CrisisJsonRow {
+                name,
+                bh: window_max_dd(&bh_net, &rows, s, e),
+                ma: window_max_dd(&ma_net, &rows, s, e),
+                vol: window_max_dd(&vol_net, &rows, s, e),
+                v1: window_max_dd(&v1_net, &rows, s, e),
+            })
+            .collect();
+        let curves = build_curve_series(&rows, &bh_net, &ma_net, &v1_net, &v1_exp_vec, 15);
+        print_json_report(
+            &rows,
+            &weights,
+            fee_bps,
+            n_threads,
+            &strat_rows,
+            &crisis_rows,
+            ml_b,
+            &ml_w,
+            latest,
+            next_v1_exp,
+            lambda_stress,
+            ra,
+            rb,
+            rd,
+            &contrib,
+            &curves,
+            "ledger/live_calls.csv",
+        );
+        return;
+    }
+
     let print_row = |name: &str, net: &[f64], gross: &[f64], sw: usize, turn: f64| {
         let pn = eval_perf(net);
         let pg = eval_perf(gross);
@@ -180,12 +259,7 @@ fn main() {
     println!();
 
     println!("\n=== Real Crisis Drawdowns (Net of Fees, Max Peak-to-Trough Hit) ===");
-    for (name, s, e) in [
-        ("2008 GFC", "2008-01-01", "2009-03-31"),
-        ("2011 Euro", "2011-04-01", "2011-12-31"),
-        ("2020 COVID", "2020-01-01", "2020-04-30"),
-        ("2022 Rate", "2022-01-01", "2022-12-31"),
-    ] {
+    for (name, s, e) in crisis_defs {
         println!(
             "  {name:<10} | B&H: {:5.1}% | 200-DMA: {:5.1}% | VolMgr: {:5.1}% | TS1 v1.0: {:5.1}%",
             window_max_dd(&bh_net, &rows, s, e) * 100.0,
@@ -194,15 +268,6 @@ fn main() {
             window_max_dd(&v1_net, &rows, s, e) * 100.0,
         );
     }
-
-    let latest = regimes.last().unwrap();
-    let latest_date = rows.last().unwrap().date.as_str();
-    let next_v1_exp = next_ts1_v1_exposure(latest, *v1_exp_vec.last().unwrap_or(&1.0));
-    let lambda_stress = match latest.regime {
-        Regime::Calm => 0.15,
-        Regime::Fragile => 0.45,
-        Regime::Crisis => 0.80,
-    };
 
     println!("\n=== Latest Live Reading ({latest_date}) ===");
     println!(
@@ -220,28 +285,13 @@ fn main() {
         latest.z_vol, latest.z_corr, latest.z_dd, latest.z_vix
     );
 
-    let n_sims = 200_000usize;
-    let horizon = 10usize;
     println!("\n=== Multi-Core Monte Carlo ({n_sims} paths, {horizon}-day horizon, lambda={lambda_stress:.2}) ===");
-    let ra = simulate_multicore(SimModel::Gaussian, &rets, &weights, n_sims, horizon, lambda_stress, n_threads);
-    let rb = simulate_multicore(SimModel::Bootstrap, &rets, &weights, n_sims, horizon, lambda_stress, n_threads);
-    let rd = simulate_multicore(SimModel::Hybrid, &rets, &weights, n_sims, horizon, lambda_stress, n_threads);
-
     println!("  Model                | VaR 95% | VaR 99% | CVaR 99% | Speed");
     println!("  ---------------------+---------+---------+----------+----------------");
     println!("  A) Gaussian          |  {:5.2}% |  {:5.2}% |   {:5.2}% | {:>9.0} sims/s", ra.var95 * 100.0, ra.var99 * 100.0, ra.cvar99 * 100.0, ra.sims_per_sec);
     println!("  B) Block Bootstrap   |  {:5.2}% |  {:5.2}% |   {:5.2}% | {:>9.0} sims/s", rb.var95 * 100.0, rb.var99 * 100.0, rb.cvar99 * 100.0, rb.sims_per_sec);
     println!("  D) Hybrid (TS1 Core) |  {:5.2}% |  {:5.2}% |   {:5.2}% | {:>9.0} sims/s", rd.var95 * 100.0, rd.var99 * 100.0, rd.cvar99 * 100.0, rd.sims_per_sec);
 
-    let mut day_idx: Vec<(usize, f64)> = rets.iter().enumerate().map(|(i, d)| (i, dot(&weights, &d.r))).collect();
-    day_idx.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let tail_n = (rets.len() / 100).max(1);
-    let mut contrib = [0.0; N_ASSETS];
-    for &(i, _) in &day_idx[..tail_n] {
-        for k in 0..N_ASSETS {
-            contrib[k] += (weights[k] * rets[i].r[k]) / (tail_n as f64);
-        }
-    }
     print!("\n  Worst 1% day avg hit by asset: ");
     for k in 0..N_ASSETS {
         print!("{} {:+.2}%{}", ASSET_NAMES[k], contrib[k] * 100.0, if k + 1 < N_ASSETS { " | " } else { "" });
