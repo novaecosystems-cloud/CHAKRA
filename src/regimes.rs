@@ -32,6 +32,7 @@ pub struct RegimePoint {
     pub z_dd: f64,
     pub z_vix: f64,
     pub vol20: f64,
+    pub ewma_vol: f64,
     pub sigma_base: f64,
     pub p_danger: f64,
     pub slope200_down: bool,
@@ -170,8 +171,18 @@ pub fn compute_regimes(rets: &[ReturnDay], weights: &[f64; N_ASSETS]) -> Vec<Reg
     let stay_danger = 0.97_f64;
     let calm_to_danger = 0.02_f64;
     let mut active_regime = Regime::Calm;
+    // J.P. Morgan RiskMetrics EWMA variance (lambda = 0.94): fast on crash day 1, smooth decay, no 20d ghost cliff.
+    let mut ewma_var = 0.0001_f64;
+    let mut ewma_hist = Vec::with_capacity(n);
 
     for t in 0..n {
+        if t == 0 {
+            ewma_var = (port_r[0] * port_r[0]).max(1e-6);
+        } else {
+            ewma_var = 0.94 * ewma_var + 0.06 * (port_r[t] * port_r[t]);
+        }
+        let ewma_vol = ewma_var.sqrt().max(1e-4);
+
         let eq_len = t + 2;
         let sma200 = if eq_len >= 200 {
             eq_idx[(eq_len - 200)..eq_len].iter().sum::<f64>() / 200.0
@@ -188,14 +199,16 @@ pub fn compute_regimes(rets: &[ReturnDay], weights: &[f64; N_ASSETS]) -> Vec<Reg
 
         if t < 20 {
             vix_hist.push(rets[t].vix);
+            ewma_hist.push(ewma_vol);
             out.push(RegimePoint {
                 score: 0.0,
                 z_vol: 0.0,
                 z_corr: 0.0,
                 z_dd: 0.0,
                 z_vix: 0.0,
-                vol20: 0.01,
-                sigma_base: 0.01,
+                vol20: ewma_vol,
+                ewma_vol,
+                sigma_base: ewma_vol,
                 p_danger,
                 slope200_down,
                 sb_corr60: 0.0,
@@ -232,13 +245,13 @@ pub fn compute_regimes(rets: &[ReturnDay], weights: &[f64; N_ASSETS]) -> Vec<Reg
         let prior_d = stay_danger * p_danger + calm_to_danger * (1.0 - p_danger);
         let prior_c = 1.0 - prior_d;
 
-        // Scale-free Calm/Danger likelihoods anchored to this portfolio's past median vol.
-        let sigma_base = if vol_hist.len() >= 20 {
-            let mut sorted = vol_hist.clone();
+        // Scale-free Calm/Danger likelihoods anchored to this portfolio's past median EWMA vol.
+        let sigma_base = if ewma_hist.len() >= 20 {
+            let mut sorted = ewma_hist.clone();
             sorted.sort_by(|a, b| a.total_cmp(b));
             sorted[sorted.len() / 2].max(1e-4)
         } else {
-            vol20.max(1e-4)
+            ewma_vol
         };
         let sigma_calm = 0.85 * sigma_base;
         let sigma_danger = 2.10 * sigma_base;
@@ -268,6 +281,7 @@ pub fn compute_regimes(rets: &[ReturnDay], weights: &[f64; N_ASSETS]) -> Vec<Reg
         active_regime = bayes_thermostat(active_regime, p_danger);
 
         vol_hist.push(vol20);
+        ewma_hist.push(ewma_vol);
         corr_hist.push(corr20);
         dd_hist.push(dd_mag);
         vix_hist.push(vix_now);
@@ -279,6 +293,7 @@ pub fn compute_regimes(rets: &[ReturnDay], weights: &[f64; N_ASSETS]) -> Vec<Reg
             z_dd,
             z_vix,
             vol20,
+            ewma_vol,
             sigma_base,
             p_danger,
             slope200_down,

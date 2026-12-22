@@ -9,6 +9,8 @@ pub struct Perf {
     pub ann_ret: f64,
     pub ann_vol: f64,
     pub sharpe: f64,
+    pub sortino: f64,
+    pub calmar: f64,
     pub max_dd: f64,
 }
 
@@ -16,6 +18,7 @@ pub fn eval_perf(daily_r: &[f64]) -> Perf {
     let mut eq = 1.0_f64;
     let mut peak = 1.0_f64;
     let mut max_dd = 0.0_f64;
+    let mut down_sq = 0.0_f64;
     for &r in daily_r {
         eq *= 1.0 + r;
         if eq > peak {
@@ -25,13 +28,20 @@ pub fn eval_perf(daily_r: &[f64]) -> Perf {
         if dd > max_dd {
             max_dd = dd;
         }
+        if r < 0.0 {
+            down_sq += r * r;
+        }
     }
-    let years = (daily_r.len() as f64) / 252.0;
+    let n = daily_r.len().max(1) as f64;
+    let years = n / 252.0;
     let ann_ret = eq.powf(1.0 / years.max(0.01)) - 1.0;
     let (m, sd) = mean_std(daily_r);
     let ann_vol = sd * (252.0_f64).sqrt();
+    let down_dev = (down_sq / n).sqrt() * (252.0_f64).sqrt();
     let sharpe = if ann_vol > 1e-9 { (m * 252.0) / ann_vol } else { 0.0 };
-    Perf { ann_ret, ann_vol, sharpe, max_dd }
+    let sortino = if down_dev > 1e-9 { (m * 252.0) / down_dev } else { 0.0 };
+    let calmar = if max_dd > 1e-9 { ann_ret / max_dd } else { 0.0 };
+    Perf { ann_ret, ann_vol, sharpe, sortino, calmar, max_dd }
 }
 
 pub fn window_max_dd(daily_r: &[f64], rows: &[MarketRow], start_date: &str, end_date: &str) -> f64 {
@@ -184,7 +194,7 @@ pub fn run_purged_logreg(regimes: &[RegimePoint], eq_hist: &[f64]) -> (Vec<f64>,
 }
 
 pub fn next_vol_managed_exposure(latest: &RegimePoint, prev_exp: f64) -> f64 {
-    let target = (latest.sigma_base / latest.vol20.max(1e-4)).clamp(0.20, 1.0);
+    let target = (latest.sigma_base / latest.ewma_vol.max(1e-4)).clamp(0.20, 1.0);
     if (target - prev_exp).abs() >= 0.15 {
         target
     } else {
@@ -218,7 +228,8 @@ pub fn run_vol_managed(regimes: &[RegimePoint]) -> Vec<f64> {
 }
 
 pub fn next_ts1_v1_exposure(latest: &RegimePoint, prev_exp: f64) -> f64 {
-    let base_exp = (latest.sigma_base / latest.vol20.max(1e-4)).clamp(0.20, 1.0);
+    // RiskMetrics EWMA inverse-vol sizing + continuous Trend200 & VIX panic brakes + 15% fee deadband.
+    let base_exp = (latest.sigma_base / latest.ewma_vol.max(1e-4)).clamp(0.20, 1.0);
     let trend_brake = if latest.slope200_down { 0.65 } else { 1.0 };
     let vix_brake = if latest.z_vix > 1.0 {
         1.0 / (1.0 + 0.35 * (latest.z_vix - 1.0))

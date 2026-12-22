@@ -145,13 +145,14 @@ pub fn print_json_report(
 
     // Latest live snapshot
     s.push_str(&format!(
-        "\"live\":{{\"date\":\"{}\",\"ts1_v1_next_exp\":{:.4},\"traffic_light\":\"{}\",\"f_score\":{:.3},\"p_danger\":{:.4},\"vol20\":{:.5},\"sigma_base\":{:.5},\"z_vol\":{:.3},\"z_corr\":{:.3},\"z_dd\":{:.3},\"z_vix\":{:.3},\"trend200\":\"{}\",\"sb_corr60\":{:.3},\"hedge_broken\":{},\"lambda_stress\":{:.2}}},",
+        "\"live\":{{\"date\":\"{}\",\"ts1_v1_next_exp\":{:.4},\"traffic_light\":\"{}\",\"f_score\":{:.3},\"p_danger\":{:.4},\"vol20\":{:.5},\"ewma_vol\":{:.5},\"sigma_base\":{:.5},\"z_vol\":{:.3},\"z_corr\":{:.3},\"z_dd\":{:.3},\"z_vix\":{:.3},\"trend200\":\"{}\",\"sb_corr60\":{:.3},\"hedge_broken\":{},\"lambda_stress\":{:.2}}},",
         esc(&rows.last().unwrap().date),
         next_v1_exp,
         latest.regime.label(),
         latest.score,
         latest.p_danger,
         latest.vol20,
+        latest.ewma_vol,
         latest.sigma_base,
         latest.z_vol,
         latest.z_corr,
@@ -170,12 +171,14 @@ pub fn print_json_report(
             s.push(',');
         }
         s.push_str(&format!(
-            "{{\"name\":\"{}\",\"net_ret\":{:.5},\"gross_ret\":{:.5},\"ann_vol\":{:.5},\"sharpe\":{:.4},\"max_dd\":{:.5},\"trades\":{},\"turn_yr\":{:.3}}}",
+            "{{\"name\":\"{}\",\"net_ret\":{:.5},\"gross_ret\":{:.5},\"ann_vol\":{:.5},\"sharpe\":{:.4},\"sortino\":{:.4},\"calmar\":{:.4},\"max_dd\":{:.5},\"trades\":{},\"turn_yr\":{:.3}}}",
             esc(st.name),
             st.net.ann_ret,
             st.gross.ann_ret,
             st.net.ann_vol,
             st.net.sharpe,
+            st.net.sortino,
+            st.net.calmar,
             st.net.max_dd,
             st.switches,
             st.turn_per_yr

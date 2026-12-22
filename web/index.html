@@ -366,7 +366,7 @@
         </div>
 
         <div class="panel">
-          <div class="panel-hdr"><span>G1 // PORTFOLIO GROWTH (2007–2026, AFTER FEES)</span><span class="sub">Hover to Inspect</span></div>
+          <div class="panel-hdr"><span>G1 // PORTFOLIO GROWTH (2000–2026, 26 YEARS AFTER FEES)</span><span class="sub">Hover to Inspect</span></div>
           <div class="panel-body">
             <div class="chart-hdr-bar">
               <div class="chart-legend">
@@ -841,8 +841,8 @@ function buildPDFReport() {
     <div class="pdf-grid">
       <div class="pdf-card"><div class="pdf-card-l">Suggested Invested</div><div class="pdf-card-v">${expPct}%</div><div class="pdf-card-s">${fmtMoney(amt*expPct/100)} invested / ${100-expPct}% cash</div></div>
       <div class="pdf-card"><div class="pdf-card-l">2-Week Severe Crash</div><div class="pdf-card-v">-${(mc.hybrid.cvar99*100).toFixed(1)}%</div><div class="pdf-card-s">~${fmtMoney(amt*mc.hybrid.cvar99)} (worst 1% avg)</div></div>
-      <div class="pdf-card"><div class="pdf-card-l">Protected Max Drop</div><div class="pdf-card-v">-${(v1.max_dd*100).toFixed(1)}%</div><div class="pdf-card-s">vs -${(bh.max_dd*100).toFixed(1)}% unprotected (2007–2026)</div></div>
-      <div class="pdf-card"><div class="pdf-card-l">Risk Score (Sharpe)</div><div class="pdf-card-v">${(v1.sharpe||0).toFixed(2)}</div><div class="pdf-card-s">Net of ${d.meta.fee_bps.toFixed(0)} bps fees (B&amp;H ${(bh.sharpe||0).toFixed(2)})</div></div>
+      <div class="pdf-card"><div class="pdf-card-l">Protected Max Drop</div><div class="pdf-card-v">-${(v1.max_dd*100).toFixed(1)}%</div><div class="pdf-card-s">vs -${(bh.max_dd*100).toFixed(1)}% unprotected (2000–2026)</div></div>
+      <div class="pdf-card"><div class="pdf-card-l">Risk Score (Sharpe / Sortino)</div><div class="pdf-card-v">${(v1.sharpe||0).toFixed(2)} / ${(v1.sortino||0).toFixed(2)}</div><div class="pdf-card-s">Calmar ${(v1.calmar||0).toFixed(2)} • Net of ${d.meta.fee_bps.toFixed(0)} bps fees</div></div>
     </div>
 
     <div class="pdf-sec">

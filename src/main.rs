@@ -63,7 +63,7 @@ fn main() {
     let weights = parse_weights(&args);
     let fee_bps = parse_fee_bps(&args);
     let fee_rate = fee_bps / 10_000.0;
-    let rows = load_market_csv("data/market_2005_2026.csv");
+    let rows = load_market_csv("data/market_2000_2026.csv");
     let rets = build_returns(&rows);
 
     if let Some(ledger_path) = parse_flag_str(&args, "--score-ledger") {
@@ -174,6 +174,7 @@ fn main() {
     }
 
     let crisis_defs = [
+        ("2000 DotCom", "2000-09-01", "2002-10-31"),
         ("2008 GFC", "2008-01-01", "2009-03-31"),
         ("2011 Euro", "2011-04-01", "2011-12-31"),
         ("2020 COVID", "2020-01-01", "2020-04-30"),
@@ -222,24 +223,24 @@ fn main() {
         return;
     }
 
-    let print_row = |name: &str, net: &[f64], gross: &[f64], sw: usize, turn: f64| {
+    let print_row = |name: &str, net: &[f64], _gross: &[f64], sw: usize, turn: f64| {
         let pn = eval_perf(net);
-        let pg = eval_perf(gross);
         println!(
-            "  {name:<22} | {:5.1}% | {:5.1}% | {:5.1}% |  {:4.2}  | {:4.1}% | {:>6} | {:>5.1}x",
+            "  {name:<22} | {:5.1}% | {:5.1}% | {:4.2} | {:4.2} | {:4.2} | {:4.1}% | {:>5} | {:>4.1}x",
             pn.ann_ret * 100.0,
-            pg.ann_ret * 100.0,
             pn.ann_vol * 100.0,
             pn.sharpe,
+            pn.sortino,
+            pn.calmar,
             pn.max_dd * 100.0,
             sw,
             turn / years
         );
     };
 
-    println!("\n=== Walk-Forward Judge (Zero Lookahead, Net of {:.2}% Fees, 2007-2026) ===", fee_rate * 100.0);
-    println!("  Strategy               | NetRet | Gross  | AnnVol | Sharpe | MaxDD | Trades | Turn/yr");
-    println!("  -----------------------+--------+--------+--------+--------+-------+--------+--------");
+    println!("\n=== Walk-Forward Judge (Zero Lookahead, Net of {:.2}% Fees, 2000-2026) ===", fee_rate * 100.0);
+    println!("  Strategy               | NetRet | AnnVol | Shrp | Sort | Calm | MaxDD | Trds  | Turn");
+    println!("  -----------------------+--------+--------+------+------+------+-------+-------+------");
     print_row("A) Buy & Hold", &bh_net, &bh_net, bh_sw, bh_turn);
     print_row("B) 200-DMA Baseline", &ma_net, &ma_gross, ma_sw, ma_turn);
     print_row("C) TS1-Bayes (Filter)", &ts1_net, &ts1_gross, ts1_sw, ts1_turn);
@@ -329,7 +330,7 @@ mod tests {
 
     #[test]
     fn hybrid_captures_fatter_tails_than_gaussian_and_bootstrap() {
-        let rows = load_market_csv("data/market_2005_2026.csv");
+        let rows = load_market_csv("data/market_2000_2026.csv");
         let rets = build_returns(&rows);
         let weights = [0.35, 0.25, 0.20, 0.15, 0.05];
         let ga = simulate_multicore(SimModel::Gaussian, &rets, &weights, 80_000, 10, 0.15, 4);
