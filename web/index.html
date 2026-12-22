@@ -330,10 +330,10 @@
     <section class="col">
       <div class="mode-tabs">
         <button id="tab-port" class="tab-btn active" onclick="switchView('portfolio')">PORTFOLIO SHIELD</button>
+        <button id="tab-hold" class="tab-btn" onclick="switchView('holdings')">MY HOLDINGS (CSV)</button>
         <button id="tab-comp" class="tab-btn" onclick="switchView('company')">COMPANY LOOKUP</button>
         <div class="quick-tickers">
           <button onclick="loadCompany('NVDA')">NVDA</button>
-          <button onclick="loadCompany('AAPL')">AAPL</button>
           <button onclick="loadCompany('RELIANCE.NS')">RELIANCE</button>
           <button onclick="loadCompany('TCS.NS')">TCS</button>
           <button onclick="loadCompany('HDFCBANK.NS')">HDFC</button>
@@ -401,6 +401,54 @@
               <thead><tr><th>Real Market Crash</th><th>Unprotected</th><th>Protected (TS1)</th><th>Unprotected Loss</th><th>Saved by TS1</th></tr></thead>
               <tbody></tbody>
             </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- VIEW 1B: REAL PORTFOLIO UPLOAD (ZERODHA / CUSTOM CSV) -->
+      <div id="view-holdings" class="col hidden">
+        <div class="panel">
+          <div class="panel-hdr"><span>H1 // REAL PORTFOLIO UPLOAD (ZERODHA / CSV)</span><span class="sub" id="hd-date">1Y Live Stock Stress</span></div>
+          <div class="panel-body">
+            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px;">
+              <input type="file" id="csv-file" accept=".csv,.txt" onchange="onCsvFile(event)" style="font-size:11px;color:var(--muted);" />
+              <button onclick="loadSampleHoldings()" style="color:var(--amber);border-color:var(--amber);">LOAD SAMPLE ZERODHA CSV</button>
+              <button onclick="runHoldings()" style="background:var(--amber);color:#000;border-color:var(--amber);font-weight:800;">ANALYZE MY HOLDINGS</button>
+            </div>
+            <textarea id="csv-box" rows="4" placeholder="Paste Zerodha holdings.csv OR simple lines like:&#10;Ticker,Value&#10;RELIANCE.NS,250000&#10;TCS.NS,250000&#10;NVDA,200000" style="width:100%;background:#05080f;color:var(--text);border:1px solid #334155;font-family:var(--mono);font-size:11px;padding:6px;margin-bottom:8px;"></textarea>
+            <div id="hd-status" style="color:var(--muted);font-size:11px;margin-bottom:6px;">Upload a Zerodha Kite holdings.csv or click "LOAD SAMPLE ZERODHA CSV" to stress-test real stocks.</div>
+
+            <div id="hd-results" class="hidden">
+              <div class="kpis" style="margin-bottom:8px;">
+                <div class="kpi">
+                  <div class="kpi-l">Your Holdings Value</div>
+                  <div class="kpi-v c-amber" id="hd-val">--</div>
+                  <div class="kpi-s" id="hd-y1">1Y Return: --</div>
+                </div>
+                <div class="kpi">
+                  <div class="kpi-l">Suggested Invested</div>
+                  <div class="kpi-v c-green" id="hd-exp">--</div>
+                  <div class="kpi-s" id="hd-status-lbl">Status: --</div>
+                </div>
+                <div class="kpi">
+                  <div class="kpi-l">2-Week Severe Crash</div>
+                  <div class="kpi-v c-red" id="hd-cvar">--</div>
+                  <div class="kpi-s" id="hd-cvar-m">Worst 1% loss</div>
+                </div>
+                <div class="kpi">
+                  <div class="kpi-l">Diversification</div>
+                  <div class="kpi-v c-cyan" id="hd-corr">--</div>
+                  <div class="kpi-s" id="hd-dd1y">Max 1Y drop: --</div>
+                </div>
+              </div>
+              <div id="hd-warns" style="margin-bottom:8px;"></div>
+              <div class="table-wrap">
+                <table id="tbl-holdings">
+                  <thead><tr><th>Stock</th><th>Weight</th><th>Value</th><th>1Y Return</th><th>Crash-Day Hit</th><th>₹/$ Hit on Crash Day</th></tr></thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -504,6 +552,7 @@ const ASSETS = ["S&P 500", "Nifty 50", "10Y Bond*", "Gold", "USD (DXY)"];
 let weightsPct = [35, 25, 20, 15, 5];
 let lastSnapshot = null;
 let activeCompany = null;
+let activeHoldings = null;
 
 function getMoneyCfg() {
   return {
@@ -525,9 +574,81 @@ function fmtPct(v, signed = false) {
 
 function switchView(mode) {
   document.getElementById("view-portfolio").classList.toggle("hidden", mode !== "portfolio");
+  document.getElementById("view-holdings").classList.toggle("hidden", mode !== "holdings");
   document.getElementById("view-company").classList.toggle("hidden", mode !== "company");
   document.getElementById("tab-port").classList.toggle("active", mode === "portfolio");
+  document.getElementById("tab-hold").classList.toggle("active", mode === "holdings");
   document.getElementById("tab-comp").classList.toggle("active", mode === "company");
+}
+
+function onCsvFile(ev) {
+  const file = ev.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    document.getElementById("csv-box").value = reader.result;
+    runHoldings();
+  };
+  reader.readAsText(file);
+}
+
+async function loadSampleHoldings() {
+  const resp = await fetch("/api/sample-holdings");
+  const d = await resp.json();
+  document.getElementById("csv-box").value = d.csv;
+  runHoldings();
+}
+
+async function runHoldings() {
+  const csv = document.getElementById("csv-box").value.trim();
+  const st = document.getElementById("hd-status");
+  if (!csv) { st.textContent = "Paste a CSV or click LOAD SAMPLE ZERODHA CSV first."; return; }
+  st.textContent = "Fetching live 1-year data for all holdings & running crash attribution...";
+  st.classList.remove("hidden");
+  const preferIndia = getMoneyCfg().cur === "₹";
+  try {
+    const resp = await fetch("/api/holdings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ csv, prefer_india: preferIndia }),
+    });
+    const h = await resp.json();
+    if (h.error) throw new Error(h.error);
+    activeHoldings = h;
+    st.classList.add("hidden");
+    document.getElementById("hd-results").classList.remove("hidden");
+    renderHoldings(h);
+  } catch (err) {
+    st.textContent = "Error: " + err.message;
+  }
+}
+
+function renderHoldings(h) {
+  document.getElementById("hd-date").textContent = `As of ${h.as_of} (${h.days}d)`;
+  document.getElementById("hd-val").textContent = fmtMoney(h.total_value);
+  document.getElementById("hd-y1").textContent = `1Y Return: ${fmtPct(h.y1_return, true)}`;
+  const ep = Math.round(h.suggested_exp * 100);
+  document.getElementById("hd-exp").textContent = `${ep}%`;
+  document.getElementById("hd-status-lbl").textContent = `${h.status} | Trend: ${h.trend}`;
+  document.getElementById("hd-cvar").textContent = `-${(h.cvar99_10d*100).toFixed(1)}%`;
+  document.getElementById("hd-cvar-m").textContent = `~${fmtMoney(h.total_value * h.cvar99_10d)} worst 1%`;
+  document.getElementById("hd-corr").textContent = `ρ = ${h.avg_corr >= 0 ? "+" : ""}${h.avg_corr.toFixed(2)}`;
+  document.getElementById("hd-dd1y").textContent = `Worst 1Y drop: -${(h.max_dd_1y*100).toFixed(1)}%`;
+
+  document.getElementById("hd-warns").innerHTML = (h.warnings || []).map(w =>
+    `<div style="background:rgba(234,179,8,0.12);border-left:2px solid var(--yellow);padding:5px 8px;margin-bottom:4px;font-size:11px;color:#fde68a;">! ${w}</div>`
+  ).join("");
+
+  document.querySelector("#tbl-holdings tbody").innerHTML = h.holdings.map(x => `
+    <tr>
+      <td><b style="color:var(--amber)">${x.symbol}</b></td>
+      <td>${(x.weight*100).toFixed(1)}%</td>
+      <td>${fmtMoney(x.value)}</td>
+      <td class="${x.y1>=0?'c-green':'c-red'}">${fmtPct(x.y1, true)}</td>
+      <td class="c-red">${(x.crash_day_pct*100).toFixed(2)}%</td>
+      <td class="c-red" style="font-weight:700">${fmtMoney(x.crash_day_money)}</td>
+    </tr>
+  `).join("");
 }
 
 function initSliders() {
@@ -695,6 +816,15 @@ function buildPDFReport() {
       </table>
     </div>` : "";
 
+  const holdBlock = activeHoldings ? `
+    <div class="pdf-sec">
+      <h3>Uploaded Real Holdings Stress Test (${fmtMoney(activeHoldings.total_value)} • Status: ${activeHoldings.status})</h3>
+      <table class="pdf-tbl">
+        <thead><tr><th>Stock</th><th>Weight</th><th>Value</th><th>1Y Return</th><th>Avg Crash-Day Hit</th></tr></thead>
+        <tbody>${activeHoldings.holdings.map(x => `<tr><td>${x.symbol}</td><td>${(x.weight*100).toFixed(1)}%</td><td>${fmtMoney(x.value)}</td><td>${fmtPct(x.y1, true)}</td><td><b>${fmtMoney(x.crash_day_money)}</b></td></tr>`).join("")}</tbody>
+      </table>
+    </div>` : "";
+
   document.getElementById("pdf-report").innerHTML = `
     <div class="pdf-hdr">
       <div>
@@ -736,6 +866,7 @@ function buildPDFReport() {
       </table>
     </div>
 
+    ${holdBlock}
     ${coBlock}
 
     <div class="pdf-foot">

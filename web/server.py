@@ -11,7 +11,10 @@ Endpoints:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import csv
 import datetime as dt
+import io
 import json
 import math
 import os
@@ -174,6 +177,257 @@ def fetch_company_news(query: str, limit: int = 5) -> list[dict[str, str]]:
         return items
     except Exception:
         return []
+
+
+def parse_holdings_csv(csv_text: str) -> list[dict[str, Any]]:
+    """
+    Parses Zerodha Kite `holdings.csv` (Instrument, Qty., LTP / Cur. val)
+    OR simple custom CSV (`ticker,value` or `ticker,qty`).
+    """
+    text = csv_text.lstrip("\ufeff").strip()
+    if not text:
+        raise ValueError("CSV is empty.")
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        raise ValueError("Missing CSV header row.")
+
+    cols = {c.strip().lower(): c for c in reader.fieldnames if c}
+    sym_col = next((cols[k] for k in ("instrument", "symbol", "ticker", "tradingsymbol", "stock") if k in cols), None)
+    val_col = next((cols[k] for k in ("cur. val", "cur val", "current value", "value", "amount", "market value") if k in cols), None)
+    qty_col = next((cols[k] for k in ("qty.", "qty", "quantity", "shares") if k in cols), None)
+    ltp_col = next((cols[k] for k in ("ltp", "price", "close", "avg. cost") if k in cols), None)
+
+    if not sym_col:
+        raise ValueError("CSV must include a ticker column (e.g. 'Instrument', 'Symbol', or 'Ticker').")
+
+    def to_num(s: str | None) -> float:
+        if not s:
+            return 0.0
+        cleaned = re.sub(r"[,₹$\s]", "", s.strip())
+        try:
+            return float(cleaned)
+        except ValueError:
+            return 0.0
+
+    parsed: list[dict[str, Any]] = []
+    for row in reader:
+        raw_sym = (row.get(sym_col) or "").strip().upper()
+        if not raw_sym:
+            continue
+        val = to_num(row.get(val_col)) if val_col else 0.0
+        qty = to_num(row.get(qty_col)) if qty_col else 0.0
+        ltp = to_num(row.get(ltp_col)) if ltp_col else 0.0
+        if val <= 0.0 and qty > 0.0 and ltp > 0.0:
+            val = qty * ltp
+        if val <= 0.0 and qty <= 0.0:
+            continue
+        parsed.append({"raw_symbol": raw_sym, "value": val, "qty": qty})
+    if not parsed:
+        raise ValueError("No valid holdings rows found (need positive value or qty).")
+    if len(parsed) > 15:
+        parsed = sorted(parsed, key=lambda x: x["value"] or x["qty"], reverse=True)[:15]
+    return parsed
+
+
+def fetch_stock_series(raw_sym: str, prefer_india: bool = True) -> dict[str, Any]:
+    sym = re.sub(r"[^A-Za-z0-9.\-^=]", "", raw_sym.upper())
+    if "." in sym or sym.startswith("^"):
+        cands = [sym]
+    else:
+        cands = [f"{sym}.NS", sym] if prefer_india else [sym, f"{sym}.NS"]
+    last_err = "not found"
+    for cand in cands:
+        try:
+            enc = urllib.parse.quote(cand)
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{enc}?range=1y&interval=1d"
+            obj = json.loads(curl_get(url, timeout=10))
+            res_list = obj.get("chart", {}).get("result")
+            if not res_list:
+                continue
+            res = res_list[0]
+            meta = res.get("meta", {})
+            ts = res.get("timestamp") or []
+            closes = res.get("indicators", {}).get("quote", [{}])[0].get("close") or []
+            dmap: dict[str, float] = {}
+            for t, c in zip(ts, closes):
+                if c is None or c <= 0:
+                    continue
+                dmap[dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%d")] = float(c)
+            if len(dmap) >= 30:
+                return {
+                    "symbol": meta.get("symbol", cand),
+                    "name": meta.get("shortName") or meta.get("longName") or cand,
+                    "currency": meta.get("currency", "INR"),
+                    "series": dmap,
+                }
+        except Exception as exc:
+            last_err = str(exc)
+    raise RuntimeError(f"{raw_sym}: {last_err}")
+
+
+def compute_holdings_risk(items: list[dict[str, Any]], fetched: list[dict[str, Any]]) -> dict[str, Any]:
+    """100% exact multi-stock portfolio risk, correlation, concentration & crash attribution."""
+    # Compute live value (use live last close * qty if value wasn't provided)
+    enriched = []
+    for item, info in zip(items, fetched):
+        dates = sorted(info["series"].keys())
+        last_px = info["series"][dates[-1]]
+        val = item["value"] if item["value"] > 0 else item["qty"] * last_px
+        enriched.append({**info, "value": val, "last_px": last_px})
+
+    total_val = sum(x["value"] for x in enriched)
+    if total_val <= 0:
+        raise ValueError("Total portfolio value must be > 0.")
+
+    weights = [x["value"] / total_val for x in enriched]
+    k = len(enriched)
+
+    # Align on union of all dates with strict causal forward-fill once every stock has started
+    all_dates = sorted({d for x in enriched for d in x["series"].keys()})
+    last_seen: list[float | None] = [None] * k
+    aligned_dates: list[str] = []
+    aligned_px: list[list[float]] = []
+    for d in all_dates:
+        for i in range(k):
+            if d in enriched[i]["series"]:
+                last_seen[i] = enriched[i]["series"][d]
+        if all(p is not None for p in last_seen):
+            aligned_dates.append(d)
+            aligned_px.append([float(p) for p in last_seen])  # type: ignore[arg-type]
+
+    n = len(aligned_dates)
+    if n < 25:
+        raise ValueError(f"Only {n} overlapping trading days found across holdings.")
+
+    # Exact daily simple returns per stock + portfolio
+    stock_rets: list[list[float]] = [[] for _ in range(k)]
+    port_rets: list[float] = []
+    eq = [1.0]
+    for t in range(1, n):
+        pr = 0.0
+        for i in range(k):
+            ri = (aligned_px[t][i] / aligned_px[t - 1][i]) - 1.0
+            stock_rets[i].append(ri)
+            pr += weights[i] * ri
+        port_rets.append(pr)
+        eq.append(eq[-1] * (1.0 + pr))
+
+    def sstd(xs: list[float]) -> float:
+        m = len(xs)
+        if m < 2:
+            return 0.0
+        mu = sum(xs) / m
+        return math.sqrt(sum((x - mu) ** 2 for x in xs) / (m - 1))
+
+    vol20 = sstd(port_rets[-20:])
+    vol1y = sstd(port_rets)
+    vol_ratio = vol20 / max(vol1y, 1e-6)
+
+    # Exact 1Y peak-to-trough max drawdown & 200-day trend
+    peak, max_dd = 1.0, 0.0
+    for e in eq:
+        if e > peak:
+            peak = e
+        dd = (peak - e) / peak
+        if dd > max_dd:
+            max_dd = dd
+    sma_win = min(200, len(eq))
+    trend_up = eq[-1] >= (sum(eq[-sma_win:]) / sma_win)
+
+    # Exact TS1 v1.0 style exposure recommendation on YOUR real holdings
+    base_exp = max(0.20, min(1.0, vol1y / max(vol20, 1e-4)))
+    trend_brake = 1.0 if trend_up else 0.65
+    suggested_exp = max(0.20, min(1.0, base_exp * trend_brake))
+
+    # Exact empirical 10-day rolling losses -> VaR 95%, VaR 99%, CVaR 99%
+    losses_10d = sorted([1.0 - (eq[t] / eq[t - 10]) for t in range(10, len(eq))])
+    mlen = len(losses_10d)
+    idx95 = min(mlen - 1, round((mlen - 1) * 0.95))
+    idx99 = min(mlen - 1, round((mlen - 1) * 0.99))
+    var95_10d = max(0.0, losses_10d[idx95])
+    var99_10d = max(0.0, losses_10d[idx99])
+    tail = losses_10d[idx99:]
+    cvar99_10d = max(0.0, sum(tail) / max(1, len(tail)))
+
+    # Average pairwise correlation (detects fake diversification!)
+    pair_corrs = []
+    for i in range(k):
+        si = sstd(stock_rets[i])
+        mi = sum(stock_rets[i]) / len(stock_rets[i])
+        for j in range(i + 1, k):
+            sj = sstd(stock_rets[j])
+            mj = sum(stock_rets[j]) / len(stock_rets[j])
+            if si > 1e-9 and sj > 1e-9:
+                cov = sum((a - mi) * (b - mj) for a, b in zip(stock_rets[i], stock_rets[j])) / (len(stock_rets[i]) - 1)
+                pair_corrs.append(max(-1.0, min(1.0, cov / (si * sj))))
+    avg_corr = sum(pair_corrs) / len(pair_corrs) if pair_corrs else 0.0
+
+    # Worst 5% day crash attribution per holding
+    ranked_days = sorted(range(len(port_rets)), key=lambda idx: port_rets[idx])
+    worst_n = max(1, len(port_rets) // 20)
+    worst_idx = ranked_days[:worst_n]
+
+    holdings_out = []
+    for i in range(k):
+        avg_crash_hit = sum(weights[i] * stock_rets[i][d] for d in worst_idx) / worst_n
+        y1_ret = (aligned_px[-1][i] / aligned_px[0][i]) - 1.0
+        holdings_out.append(
+            {
+                "symbol": enriched[i]["symbol"],
+                "name": enriched[i]["name"],
+                "value": round(enriched[i]["value"], 2),
+                "weight": weights[i],
+                "last_px": round(enriched[i]["last_px"], 2),
+                "y1": y1_ret,
+                "crash_day_pct": avg_crash_hit,
+                "crash_day_money": avg_crash_hit * total_val,
+            }
+        )
+    holdings_out.sort(key=lambda x: x["crash_day_pct"])
+
+    # Concentration & diversification warnings
+    warnings = []
+    max_w = max(holdings_out, key=lambda x: x["weight"])
+    if max_w["weight"] > 0.30:
+        warnings.append(f"High single-stock concentration: {max_w['symbol']} is {max_w['weight']*100:.0f}% of your portfolio.")
+    if k >= 3 and avg_corr > 0.50:
+        warnings.append(f"Fake diversification warning: average stock correlation is +{avg_corr:.2f} (stocks move together in drops).")
+    if not trend_up:
+        warnings.append("Portfolio is below its 200-day trend — TS1 recommends holding extra cash cushion.")
+
+    status = "HIGH RISK" if (vol_ratio >= 1.4 or (not trend_up and vol20 * math.sqrt(252) > 0.25)) else ("ELEVATED" if (vol_ratio >= 1.15 or not trend_up) else "CALM")
+    stride = max(1, len(aligned_dates) // 100)
+    chart = [{"d": aligned_dates[i], "e": round(eq[i], 4)} for i in range(0, len(aligned_dates), stride)]
+    if chart[-1]["d"] != aligned_dates[-1]:
+        chart.append({"d": aligned_dates[-1], "e": round(eq[-1], 4)})
+
+    return {
+        "as_of": aligned_dates[-1],
+        "days": n - 1,
+        "total_value": round(total_val, 2),
+        "y1_return": eq[-1] - 1.0,
+        "vol20_ann": vol20 * math.sqrt(252.0),
+        "vol1y_ann": vol1y * math.sqrt(252.0),
+        "vol_ratio": vol_ratio,
+        "max_dd_1y": max_dd,
+        "trend": "UP" if trend_up else "DOWN",
+        "suggested_exp": suggested_exp,
+        "status": status,
+        "avg_corr": avg_corr,
+        "var95_10d": var95_10d,
+        "var99_10d": var99_10d,
+        "cvar99_10d": cvar99_10d,
+        "warnings": warnings,
+        "holdings": holdings_out,
+        "chart": chart,
+    }
+
+
+def analyze_holdings_csv(csv_text: str, prefer_india: bool = True) -> dict[str, Any]:
+    items = parse_holdings_csv(csv_text)
+    with ThreadPoolExecutor(max_workers=min(8, len(items))) as pool:
+        fetched = list(pool.map(lambda it: fetch_stock_series(it["raw_symbol"], prefer_india=prefer_india), items))
+    return compute_holdings_risk(items, fetched)
 
 
 def lookup_company(raw_ticker: str) -> dict[str, Any]:
@@ -441,10 +695,27 @@ class TerminalHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": str(exc)})
             return
 
+        if parsed.path == "/api/sample-holdings":
+            sample = (ROOT / "data" / "sample_zerodha_holdings.csv").read_text(encoding="utf-8")
+            self._send_json(200, {"csv": sample})
+            return
+
         self.send_error(404, "Not Found")
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/holdings":
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            try:
+                body = json.loads(raw.decode("utf-8"))
+                csv_text = str(body.get("csv", ""))
+                prefer_india = bool(body.get("prefer_india", True))
+                res = analyze_holdings_csv(csv_text, prefer_india=prefer_india)
+                self._send_json(200, res)
+            except Exception as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
         if parsed.path == "/api/explain":
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
