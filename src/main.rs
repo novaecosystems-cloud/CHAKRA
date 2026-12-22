@@ -10,12 +10,12 @@ use std::thread;
 
 use crate::data::{ASSET_NAMES, N_ASSETS, build_returns, dot, load_market_csv};
 use crate::json_out::{CrisisJsonRow, StrategyJsonRow, build_curve_series, print_json_report};
-use crate::ledger::{append_live_ledger, score_live_ledger};
+use crate::ledger::{LiveExposures, append_live_ledger, score_live_ledger};
 use crate::monte_carlo::{SimModel, simulate_multicore};
 use crate::regimes::{Regime, compute_regimes};
 use crate::strategies::{
-    FEAT_NAMES, N_FEATS, apply_fees, eval_perf, next_ts1_v1_exposure, run_purged_logreg,
-    run_ts1_v1, run_vol_managed, window_max_dd,
+    FEAT_NAMES, N_FEATS, apply_fees, eval_perf, next_dma200_exposure, next_ts1_v1_exposure,
+    next_vol_managed_exposure, run_purged_logreg, run_ts1_v1, run_vol_managed, window_max_dd,
 };
 
 fn parse_flag_str<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -149,6 +149,8 @@ fn main() {
     let latest = regimes.last().unwrap();
     let latest_date = rows.last().unwrap().date.as_str();
     let next_v1_exp = next_ts1_v1_exposure(latest, *v1_exp_vec.last().unwrap_or(&1.0));
+    let next_volm_exp = next_vol_managed_exposure(latest, *vol_exp_vec.last().unwrap_or(&1.0));
+    let next_dma_exp = next_dma200_exposure(&eq_hist);
     let lambda_stress = match latest.regime {
         Regime::Calm => 0.15,
         Regime::Fragile => 0.45,
@@ -300,7 +302,12 @@ fn main() {
 
     if let Some(ledger_path) = parse_flag_str(&args, "--log-live") {
         let label = parse_flag_str(&args, "--label").unwrap_or("custom");
-        append_live_ledger(ledger_path, latest_date, label, &weights, latest, next_v1_exp, rd);
+        let exps = LiveExposures {
+            champion_v1: next_v1_exp,
+            challenger_volmgr: next_volm_exp,
+            challenger_dma200: next_dma_exp,
+        };
+        append_live_ledger(ledger_path, latest_date, label, &weights, latest, exps, rd);
     }
 }
 
@@ -310,6 +317,15 @@ mod tests {
     use crate::monte_carlo::cholesky;
     use crate::regimes::bayes_thermostat;
     use crate::strategies::{fit_l2_logreg, sigmoid};
+
+    #[test]
+    fn champion_vs_challenger_verdict_requires_min_days_and_margin() {
+        use crate::ledger::promotion_verdict;
+        assert!(promotion_verdict(15, 0.50, 1.40, 1.20).starts_with("HOLD CHAMPION"));
+        assert!(promotion_verdict(60, 0.90, 0.95, 0.85).starts_with("KEEP CHAMPION"));
+        assert!(promotion_verdict(60, 0.80, 0.95, 0.85).starts_with("PROMOTE VolMgr"));
+        assert!(promotion_verdict(60, 0.80, 0.85, 0.95).starts_with("PROMOTE 200-DMA"));
+    }
 
     #[test]
     fn hybrid_captures_fatter_tails_than_gaussian_and_bootstrap() {

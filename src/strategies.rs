@@ -183,6 +183,25 @@ pub fn run_purged_logreg(regimes: &[RegimePoint], eq_hist: &[f64]) -> (Vec<f64>,
     (exp_vec, w, b)
 }
 
+pub fn next_vol_managed_exposure(latest: &RegimePoint, prev_exp: f64) -> f64 {
+    let target = (latest.sigma_base / latest.vol20.max(1e-4)).clamp(0.20, 1.0);
+    if (target - prev_exp).abs() >= 0.15 {
+        target
+    } else {
+        prev_exp
+    }
+}
+
+pub fn next_dma200_exposure(eq_hist: &[f64]) -> f64 {
+    if eq_hist.len() >= 200 {
+        let last = *eq_hist.last().unwrap();
+        let sma = eq_hist[(eq_hist.len() - 200)..].iter().sum::<f64>() / 200.0;
+        if last >= sma { 1.0 } else { 0.25 }
+    } else {
+        1.0
+    }
+}
+
 /// Moreira & Muir (2017) Volatility-Managed sizing (no leverage, 15% deadband).
 pub fn run_vol_managed(regimes: &[RegimePoint]) -> Vec<f64> {
     let mut out = Vec::with_capacity(regimes.len());
@@ -192,11 +211,7 @@ pub fn run_vol_managed(regimes: &[RegimePoint]) -> Vec<f64> {
             out.push(1.0);
             continue;
         }
-        let prev = &regimes[t - 1];
-        let target = (prev.sigma_base / prev.vol20.max(1e-4)).clamp(0.20, 1.0);
-        if (target - cur_exp).abs() >= 0.15 {
-            cur_exp = target;
-        }
+        cur_exp = next_vol_managed_exposure(&regimes[t - 1], cur_exp);
         out.push(cur_exp);
     }
     out
