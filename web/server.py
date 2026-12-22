@@ -1,16 +1,10 @@
 #!/usr/bin/env python3
 """
-Test Subject 1 — Bloomberg-Style Terminal Server (Python stdlib only, zero pip deps)
+Test Subject 1 — Bloomberg-Style Risk Terminal Server (Python stdlib only)
 
-Architecture:
-  - /api/run?weights=0.35,0.25,0.20,0.15,0.05&fee_bps=10
-      Executes our compiled pure-Rust engine (`target/release/test_subject_1.exe --json`)
-      and returns 100% deterministic, verified risk numbers + 19-year chart data.
-  - /api/explain  (POST {"question": "...", "snapshot": {...}})
-      READ-ONLY AI Analyst: inspects ONLY Rust's verified JSON snapshot and answers
-      in plain English. Supports any OpenAI-compatible open-source LLM backend
-      (llama.cpp llama-server, LM Studio, vLLM, or Ollama — e.g. Qwen2.5-3B / Qwen3-4B),
-      with an instant deterministic Glass-Box fallback if no local LLM is running.
+- /api/run      : Runs our compiled pure-Rust engine (`--json`) for any portfolio & fee.
+- /api/explain  : Strictly READ-ONLY explainer that turns verified Rust numbers into
+                  easy, trustworthy plain English (never modifies or invents numbers).
 """
 
 from __future__ import annotations
@@ -18,7 +12,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,11 +24,6 @@ EXE_PATH = ROOT / "target" / "release" / ("test_subject_1.exe" if os.name == "nt
 HOST = os.environ.get("TS1_HOST", "127.0.0.1")
 PORT = int(os.environ.get("TS1_PORT", "8765"))
 
-# Open-source OpenAI-compatible endpoints checked in priority order:
-# 1) Custom env override (e.g. llama.cpp server / LM Studio / vLLM / DeepSeek / Qwen3)
-# 2) Local llama-server on :8080 (Qwen2.5-3B / Qwen3-4B GGUF)
-# 3) Local LM Studio on :1234
-# 4) Local Ollama OpenAI-compat API on :11434
 CUSTOM_LLM_URL = os.environ.get("TS1_LLM_URL", "").strip()
 CUSTOM_LLM_MODEL = os.environ.get("TS1_LLM_MODEL", "").strip()
 
@@ -57,15 +45,15 @@ def run_rust_engine(weights: str, fee_bps: str) -> dict[str, Any]:
 
 
 def detect_llm_backend() -> tuple[str, str, str]:
-    """Return (provider_label, base_url, model_name) for the strongest running open-source backend."""
+    """Detect any running open-source OpenAI-compatible server (llama.cpp, LM Studio, Ollama)."""
     candidates: list[tuple[str, str, str]] = []
     if CUSTOM_LLM_URL:
-        candidates.append(("Custom Open-Source API", CUSTOM_LLM_URL.rstrip("/"), CUSTOM_LLM_MODEL or "local-model"))
+        candidates.append(("Custom Open-Source Model", CUSTOM_LLM_URL.rstrip("/"), CUSTOM_LLM_MODEL or "local-model"))
     candidates.extend(
         [
-            ("llama.cpp (Open-Source GGUF)", "http://127.0.0.1:8080/v1", CUSTOM_LLM_MODEL or "qwen2.5"),
+            ("llama.cpp (Open-Source)", "http://127.0.0.1:8080/v1", CUSTOM_LLM_MODEL or "qwen2.5"),
             ("LM Studio (Open-Source)", "http://127.0.0.1:1234/v1", CUSTOM_LLM_MODEL or "local-model"),
-            ("Ollama Open-Source Runner", "http://127.0.0.1:11434/v1", CUSTOM_LLM_MODEL or ""),
+            ("Ollama Runner", "http://127.0.0.1:11434/v1", CUSTOM_LLM_MODEL or ""),
         ]
     )
     for label, base, model in candidates:
@@ -75,7 +63,6 @@ def detect_llm_backend() -> tuple[str, str, str]:
                     data = json.loads(resp.read().decode("utf-8"))
                     ids = [m.get("id", "") for m in data.get("data", []) if m.get("id")]
                     if not model and ids:
-                        # Prefer Qwen / DeepSeek / Mistral / larger models over tiny 1B models
                         preferred = sorted(
                             ids,
                             key=lambda x: (
@@ -87,79 +74,107 @@ def detect_llm_backend() -> tuple[str, str, str]:
                     return label, base, model or "local-model"
         except Exception:
             continue
-    return "Deterministic Glass-Box Analyst (Zero-LLM)", "", "glassbox-rules"
+    return "Glass-Box Verified Explainer", "", "verified-rules"
 
 
-def glassbox_fallback_answer(question: str, snap: dict[str, Any]) -> str:
+def easy_verified_answer(question: str, snap: dict[str, Any], amount: float, currency: str) -> str:
     live = snap.get("live", {})
     mc = snap.get("monte_carlo", {})
     strats = {s["name"]: s for s in snap.get("strategies", [])}
     v1 = strats.get("TS1 v1.0 (Combined)", {})
     bh = strats.get("Buy & Hold", {})
-    ma = strats.get("200-DMA Baseline", {})
     contrib = sorted(snap.get("tail_contrib", []), key=lambda x: x["avg_hit"])
     weakest = contrib[0] if contrib else {"name": "N/A", "avg_hit": 0.0}
 
-    q = question.lower()
-    exp_pct = live.get("ts1_v1_next_exp", 0.0) * 100.0
-    vol20 = live.get("vol20", 0.0) * 100.0
-    sbase = live.get("sigma_base", 0.0) * 100.0
-    light = live.get("traffic_light", "CALM")
+    exp_pct = round(live.get("ts1_v1_next_exp", 0.0) * 100.0)
+    cash_pct = 100 - exp_pct
+    vol_now = live.get("vol20", 0.0) * 100.0
+    vol_norm = live.get("sigma_base", 0.0) * 100.0
+    ratio = vol_now / max(vol_norm, 0.01)
     trend = live.get("trend200", "UP")
-    cvar = mc.get("hybrid", {}).get("cvar99", 0.0) * 100.0
-    g_cvar = mc.get("gaussian", {}).get("cvar99", 0.0) * 100.0
+    light = live.get("traffic_light", "CALM")
+    cvar = mc.get("hybrid", {}).get("cvar99", 0.0)
+    var95 = mc.get("hybrid", {}).get("var95", 0.0)
+    cvar_money = amount * cvar
+    var95_money = amount * var95
+    invested_money = amount * (exp_pct / 100.0)
+    cash_money = amount - invested_money
 
-    if any(k in q for k in ("var", "cvar", "tail", "crash", "worst", "lose", "loss")):
+    def money(v: float) -> str:
+        return f"{currency}{v:,.0f}"
+
+    q = question.lower()
+    if any(k in q for k in ("lose", "loss", "crash", "risk", "worst", "var", "cvar", "money", "safe")):
         return (
-            f"Under current regime ({light}), TS1's Huber Hybrid Monte Carlo (200,000 10-day paths) estimates "
-            f"10-day VaR 99% = {mc.get('hybrid', {}).get('var99', 0)*100:.2f}% and CVaR 99% (average worst-1% crash) = {cvar:.2f}% "
-            f"(vs Gaussian's thin-tailed {g_cvar:.2f}%). The weakest link on worst 1% historical days is "
-            f"{weakest['name']} ({weakest['avg_hit']*100:+.2f}% avg daily hit)."
+            f"On a {money(amount)} portfolio (checked across 200,000 simulated 2-week paths):\n"
+            f"• Normal rough 2 weeks (1-in-20 chance): expect up to {var95*100:.1f}% drop (~{money(var95_money)}).\n"
+            f"• Severe crash (worst 1% of scenarios): average hit is {cvar*100:.1f}% (~{money(cvar_money)}).\n"
+            f"• Biggest weak spot during crashes: {weakest['name']} (averages {weakest['avg_hit']*100:+.2f}% on the worst market days).\n"
+            f"• Every number above comes directly from the verified Rust engine — nothing is guessed."
         )
-    if any(k in q for k in ("why", "exposure", "today", "status", "signal", "trend")):
+
+    if any(k in q for k in ("why", "today", "exposure", "invest", "cash", "buy", "sell", "status")):
+        vol_word = (
+            f"swinging {ratio:.1f}x harder than normal ({vol_now:.2f}%/day vs {vol_norm:.2f}% usual)"
+            if ratio >= 1.25
+            else f"moving calmly ({vol_now:.2f}%/day vs {vol_norm:.2f}% usual)"
+        )
+        trend_word = "pointing DOWN (below its 200-day trend)" if trend == "DOWN" else "pointing UP (healthy uptrend)"
+        hedge_word = (
+            "Stocks and bonds are falling together right now (safety net weakened)."
+            if live.get("hedge_broken")
+            else "Bonds are still offsetting stock drops normally."
+        )
         return (
-            f"As of {live.get('date', 'latest')}, TS1 v1.0 sets next-session exposure to {exp_pct:.0f}% "
-            f"(Traffic Light: {light}, P_danger = {live.get('p_danger', 0)*100:.1f}%). "
-            f"Drivers: 20-day daily vol is {vol20:.2f}% vs normal baseline {sbase:.2f}% (Vol Z = {live.get('z_vol', 0):+.2f}), "
-            f"200-day trend is {trend}, VIX Z = {live.get('z_vix', 0):+.2f}, and S&P-Bond 60d correlation is {live.get('sb_corr60', 0):+.2f}."
+            f"Plain-English call for {live.get('date', 'latest close')} — Status: {light}\n"
+            f"• Suggested split on {money(amount)}: keep {exp_pct}% invested ({money(invested_money)}) and {cash_pct}% in cash ({money(cash_money)}).\n"
+            f"• Why: Markets are {vol_word}, and the long-term trend is {trend_word}.\n"
+            f"• Safety net: {hedge_word}"
         )
+
     return (
-        f"Snapshot ({live.get('date', '?')}): TS1 v1.0 recommends {exp_pct:.0f}% exposure ({light}, 200d trend {trend}). "
-        f"Net of {snap.get('meta', {}).get('fee_bps', 10):.0f} bps fees over 19 years, TS1 v1.0 achieved Sharpe {v1.get('sharpe', 0):.2f} "
-        f"(vs Buy & Hold {bh.get('sharpe', 0):.2f} and 200-DMA {ma.get('sharpe', 0):.2f}) with {v1.get('turn_yr', 0):.1f}x/yr turnover. "
-        f"10-day Hybrid CVaR 99% is {cvar:.2f}%; weakest link in crashes is {weakest['name']} ({weakest['avg_hit']*100:+.2f}%)."
+        f"Summary for {live.get('date', 'latest close')} ({light}):\n"
+        f"• Action: Stay {exp_pct}% invested ({money(invested_money)}) and hold {cash_pct}% cash ({money(cash_money)}).\n"
+        f"• Crash Risk (2-week worst 1%): {cvar*100:.1f}% (~{money(cvar_money)}). Main risk source: {weakest['name']}.\n"
+        f"• Track Record (2007–2026, after {snap.get('meta', {}).get('fee_bps', 10):.0f} bps fees): "
+        f"Protected return {v1.get('net_ret', 0)*100:.1f}%/yr with worst drop -{v1.get('max_dd', 0)*100:.1f}% "
+        f"(vs unprotected -{bh.get('max_dd', 0)*100:.1f}%)."
     )
 
 
-def ask_readonly_analyst(question: str, snap: dict[str, Any]) -> dict[str, str]:
+def ask_readonly_analyst(question: str, snap: dict[str, Any], amount: float, currency: str) -> dict[str, str]:
     provider, base_url, model = detect_llm_backend()
     if not base_url:
-        return {"provider": provider, "model": model, "answer": glassbox_fallback_answer(question, snap)}
+        return {
+            "provider": provider,
+            "model": model,
+            "answer": easy_verified_answer(question, snap, amount, currency),
+        }
 
     compact = {
-        "meta": snap.get("meta"),
+        "portfolio_amount": amount,
+        "currency": currency,
         "weights": snap.get("weights"),
         "live": snap.get("live"),
-        "strategies": snap.get("strategies"),
         "crises": snap.get("crises"),
-        "logreg": snap.get("logreg"),
         "monte_carlo": snap.get("monte_carlo"),
         "tail_contrib": snap.get("tail_contrib"),
+        "watchlist": snap.get("watchlist"),
     }
     sys_msg = (
-        "You are the READ-ONLY Quantitative Risk Analyst for Test Subject 1. "
-        "You NEVER modify or invent numbers. Answer strictly from the verified Rust JSON snapshot provided. "
-        "Keep answers concise (2-4 sharp institutional sentences), cite exact percentages from the JSON, "
-        "and clearly explain the math in plain English when asked."
+        "You are a calm, trustworthy, READ-ONLY portfolio risk explainer. "
+        "Speak in simple everyday English — NO Wall Street jargon (avoid terms like 'leptokurtosis', 'Huber', 'z-score' without plain words). "
+        "NEVER invent or change numbers; use ONLY the exact verified JSON facts provided. "
+        "Give 3-4 short bullet points with real money impact when helpful. Be honest about uncertainty."
     )
     payload = json.dumps(
         {
             "model": model,
             "temperature": 0.2,
-            "max_tokens": 220,
+            "max_tokens": 240,
             "messages": [
                 {"role": "system", "content": sys_msg},
-                {"role": "user", "content": f"VERIFIED_RUST_JSON:\n{json.dumps(compact)}\n\nQUESTION: {question}"},
+                {"role": "user", "content": f"VERIFIED_DATA:\n{json.dumps(compact)}\n\nUSER QUESTION: {question}"},
             ],
         }
     ).encode("utf-8")
@@ -176,9 +191,9 @@ def ask_readonly_analyst(question: str, snap: dict[str, Any]) -> dict[str, str]:
         return {"provider": provider, "model": model, "answer": ans}
     except Exception:
         return {
-            "provider": "Deterministic Glass-Box Analyst (LLM Fallback)",
-            "model": "glassbox-rules",
-            "answer": glassbox_fallback_answer(question, snap),
+            "provider": "Glass-Box Verified Explainer",
+            "model": "verified-rules",
+            "answer": easy_verified_answer(question, snap, amount, currency),
         }
 
 
@@ -207,7 +222,7 @@ class TerminalHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/status":
             provider, _, model = detect_llm_backend()
-            self._send_json(200, {"ok": True, "engine": str(EXE_PATH.name), "analyst_provider": provider, "analyst_model": model})
+            self._send_json(200, {"ok": True, "analyst_provider": provider, "analyst_model": model})
             return
 
         if parsed.path == "/api/run":
@@ -230,9 +245,11 @@ class TerminalHandler(BaseHTTPRequestHandler):
             raw = self.rfile.read(length)
             try:
                 body = json.loads(raw.decode("utf-8"))
-                q = str(body.get("question", "")).strip() or "Summarize today's risk reading."
+                q = str(body.get("question", "")).strip() or "Why is this exposure recommended today?"
                 snap = body.get("snapshot", {})
-                res = ask_readonly_analyst(q, snap)
+                amount = float(body.get("amount", 1000000))
+                currency = str(body.get("currency", "₹"))
+                res = ask_readonly_analyst(q, snap, amount, currency)
                 self._send_json(200, res)
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
@@ -242,9 +259,8 @@ class TerminalHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     provider, _, model = detect_llm_backend()
-    print(f"=== TEST SUBJECT 1 — Bloomberg-Style Risk Terminal ===")
+    print("=== TEST SUBJECT 1 — Bloomberg-Style Risk Terminal ===")
     print(f"  URL     : http://{HOST}:{PORT}")
-    print(f"  Engine  : {EXE_PATH}")
     print(f"  Analyst : {provider} [{model}] (STRICTLY READ-ONLY)")
     server = ThreadingHTTPServer((HOST, PORT), TerminalHandler)
     try:

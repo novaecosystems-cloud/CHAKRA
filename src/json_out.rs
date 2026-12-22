@@ -103,6 +103,36 @@ pub fn print_json_report(
         n_threads
     ));
 
+    // Live 6-market watchlist (latest close, 1D%, 1M/21d%, 1Y/252d%)
+    let last = rows.last().unwrap();
+    let idx_1d = rows.len().saturating_sub(2);
+    let idx_1m = rows.len().saturating_sub(22);
+    let idx_1y = rows.len().saturating_sub(253);
+    let pct_chg = |now: f64, prev: f64| -> f64 {
+        if prev.abs() < 1e-9 { 0.0 } else { (now / prev) - 1.0 }
+    };
+    let watch_items = [
+        ("SPX", "S&P 500 (US)", last.sp500, rows[idx_1d].sp500, rows[idx_1m].sp500, rows[idx_1y].sp500),
+        ("NIFTY", "Nifty 50 (India)", last.nifty50, rows[idx_1d].nifty50, rows[idx_1m].nifty50, rows[idx_1y].nifty50),
+        ("VIX", "Fear Index (VIX)", last.vix, rows[idx_1d].vix, rows[idx_1m].vix, rows[idx_1y].vix),
+        ("US10Y", "US 10Y Yield (%)", last.us10y, rows[idx_1d].us10y, rows[idx_1m].us10y, rows[idx_1y].us10y),
+        ("GOLD", "Gold Futures", last.gold, rows[idx_1d].gold, rows[idx_1m].gold, rows[idx_1y].gold),
+        ("DXY", "US Dollar Index", last.dxy, rows[idx_1d].dxy, rows[idx_1m].dxy, rows[idx_1y].dxy),
+    ];
+    s.push_str("\"watchlist\":[");
+    for (i, &(sym, name, now, p1d, p1m, p1y)) in watch_items.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!(
+            "{{\"sym\":\"{sym}\",\"name\":\"{name}\",\"price\":{now:.2},\"d1\":{:.5},\"m1\":{:.5},\"y1\":{:.5}}}",
+            pct_chg(now, p1d),
+            pct_chg(now, p1m),
+            pct_chg(now, p1y)
+        ));
+    }
+    s.push_str("],");
+
     // Weights
     s.push_str("\"weights\":[");
     for i in 0..N_ASSETS {
